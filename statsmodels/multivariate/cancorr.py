@@ -132,7 +132,6 @@ class CanCorr(Model):
     y_cancoef : ndarray
         The canonical coefficients for endog, k_endog by k.
     x_cancoef : ndarray
-<<<<<<< HEAD
         The canonical coefficients for exog
     penalized_roots : ndarray
         Singular values of the ridge-whitened cross-covariance. These equal
@@ -154,9 +153,6 @@ class CanCorr(Model):
     unit penalized sums of squares, continuously extending the classical
     normalization. Only numerically nonzero data directions are retained.
     The classical F approximation is not available for penalized fits.
-=======
-        The canonical coefficients for exog, k_exog by k.
->>>>>>> upstream/main
 
     References
     ----------
@@ -174,16 +170,10 @@ class CanCorr(Model):
             raise ValueError("standardize must be a boolean")
         self.standardize = bool(standardize)
         super().__init__(endog, exog, missing=missing, hasconst=hasconst, **kwargs)
-<<<<<<< HEAD
         # ModelData squeezes a single endogenous column to one dimension.
         if self.endog.ndim == 1:
             self.endog = self.endog[:, None]
         self._init_keys.extend(["penalty", "standardize"])
-=======
-        if self.endog.ndim == 1:
-            # a single endog variable is stored as a 1-d array
-            self.endog = self.endog[:, None]
->>>>>>> upstream/main
         # Declared before `_fit` populates them, for a consistent attribute
         # set even if an exception occurs during fitting.
         self.cancorr = None
