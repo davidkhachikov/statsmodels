@@ -9,8 +9,37 @@ import scipy
 
 from statsmodels.base.model import Model
 from statsmodels.iolib import summary2
+from statsmodels.tools.tools import Bunch
 
 from .multivariate_ols import multivariate_stats
+
+
+def _validate_penalty(penalty):
+    values = np.asarray(penalty, dtype=float)
+    if values.ndim == 0:
+        values = np.repeat(values, 2)
+    if values.shape != (2,) or not np.isfinite(values).all() or np.any(values < 0):
+        raise ValueError("penalty must contain two finite nonnegative values")
+    return tuple(float(value) for value in values)
+
+
+def _validate_views(exog, endog, min_rows):
+    x, y = np.asarray(exog, dtype=float), np.asarray(endog, dtype=float)
+    if x.ndim != 2 or y.ndim != 2 or not x.shape[1] or not y.shape[1]:
+        raise ValueError("Views must be nonempty two-dimensional arrays")
+    if len(x) != len(y) or len(x) < min_rows:
+        raise ValueError(f"Views need matching rows and at least {min_rows} observations")
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError("Views must contain only finite values")
+    return x, y
+
+
+def _paired_correlations(x, y):
+    xc, yc = x - x.mean(0), y - y.mean(0)
+    denominator = np.linalg.norm(xc, axis=0) * np.linalg.norm(yc, axis=0)
+    if len(x) < 2 or np.any(denominator == 0):
+        raise ValueError("Correlation requires at least two nonconstant score observations")
+    return np.clip(np.sum(xc * yc, axis=0) / denominator, -1, 1)
 
 
 class CanCorr(Model):
@@ -42,6 +71,16 @@ class CanCorr(Model):
         Indicates whether the RHS includes a user-supplied constant. If True,
         a constant is assumed. If False, no constant is checked for. If
         None, the code checks for a constant.
+    penalty : float or pair of float, optional
+        Nonnegative trace-relative ridge penalties for exog and endog,
+        respectively. A scalar applies to both views. The default, zero,
+        preserves the classical calculation. The covariance penalty in each
+        view is ``penalty * trace(S) / n_features``, where S is its sample
+        covariance after training preprocessing.
+    standardize : bool, optional
+        Standardize each view by its training sample standard deviations.
+        The default is False. Constant columns have scale one; a view with
+        zero penalty must still have full column rank.
     **kwargs
         Extra arguments that are used to set model properties when using the
         formula interface.
@@ -58,6 +97,26 @@ class CanCorr(Model):
         The canonical coefficients for endog
     x_cancoef : ndarray
         The canonical coefficients for exog
+    penalized_roots : ndarray
+        Singular values of the ridge-whitened cross-covariance. These equal
+        cancorr for the classical default but generally differ under ridge.
+    x_mean, y_mean : ndarray
+        Training means of exog and endog.
+    x_scale, y_scale : ndarray
+        Training standard deviations, or ones when standardize is False.
+    lambda_x, lambda_y : float
+        Absolute covariance penalties after training preprocessing.
+
+    Notes
+    -----
+    With positive penalties the method supports collinear and wide views.
+    Components follow the order of penalized_roots; cancorr contains Pearson
+    correlations of their training scores and need not have the same values
+    or ordering. Coefficients apply to centered original features, with any
+    standardization already absorbed into them. Their normalization uses
+    unit penalized sums of squares, continuously extending the classical
+    normalization. Only numerically nonzero data directions are retained.
+    The classical F approximation is not available for penalized fits.
 
     References
     ----------
@@ -67,15 +126,93 @@ class CanCorr(Model):
     """
 
     def __init__(
-        self, endog, exog, tolerance=1e-8, missing="none", hasconst=None, **kwargs
+        self, endog, exog, tolerance=1e-8, missing="none", hasconst=None,
+        *, penalty=0.0, standardize=False, **kwargs
     ):
+        self.penalty = _validate_penalty(penalty)
+        if not isinstance(standardize, (bool, np.bool_)):
+            raise ValueError("standardize must be a boolean")
+        self.standardize = bool(standardize)
         super().__init__(endog, exog, missing=missing, hasconst=hasconst, **kwargs)
+        # ModelData squeezes a single endogenous column to one dimension.
+        if self.endog.ndim == 1:
+            self.endog = self.endog[:, None]
+        self._init_keys.extend(["penalty", "standardize"])
         # Declared before `_fit` populates them, for a consistent attribute
         # set even if an exception occurs during fitting.
         self.cancorr = None
         self.x_cancoef = None
         self.y_cancoef = None
-        self._fit(tolerance)
+        self.x_mean = np.asarray(self.exog).mean(0)
+        self.y_mean = np.asarray(self.endog).mean(0)
+        self.x_scale = np.ones(self.exog.shape[1])
+        self.y_scale = np.ones(self.endog.shape[1])
+        self.lambda_x = self.lambda_y = 0.0
+        if self.penalty == (0.0, 0.0) and not self.standardize:
+            # Keep the existing path, including coefficient normalization.
+            self._fit(tolerance)
+            self.penalized_roots = self.cancorr.copy()
+        else:
+            self._fit_ridge(tolerance)
+
+    def _fit_ridge(self, tolerance):
+        x, y = _validate_views(self.exog, self.endog, min_rows=3)
+        xc, yc = x - self.x_mean, y - self.y_mean
+        if self.standardize:
+            self.x_scale = xc.std(0, ddof=1)
+            self.y_scale = yc.std(0, ddof=1)
+            self.x_scale[self.x_scale == 0] = 1
+            self.y_scale[self.y_scale == 0] = 1
+        xc, yc = xc / self.x_scale, yc / self.y_scale
+        n_minus_one = len(x) - 1
+
+        def factors(z, alpha):
+            u, s, vt = svd(z, full_matrices=False)
+            threshold = max(tolerance, s[0] * max(z.shape) * np.finfo(float).eps)
+            rank = int(np.sum(s > threshold))
+            if not rank:
+                raise ValueError("Each view must have nonzero numerical rank")
+            if alpha == 0 and rank < z.shape[1]:
+                raise ValueError("A view with zero penalty must have full column rank")
+            lam = float(alpha * np.sum(s ** 2) / n_minus_one / z.shape[1])
+            if not np.isfinite(lam * n_minus_one):
+                raise ValueError("The covariance penalty is too large")
+            s, u, vt = s[:rank], u[:, :rank], vt[:rank]
+            denominator = np.sqrt(s ** 2 + n_minus_one * lam)
+            return u, s / denominator, vt.T / denominator, lam
+
+        ux, fx, wx, self.lambda_x = factors(xc, self.penalty[0])
+        uy, fy, wy, self.lambda_y = factors(yc, self.penalty[1])
+        left, roots, right = svd(fx[:, None] * (ux.T @ uy) * fy[None, :],
+                                 full_matrices=False)
+        self.x_cancoef = (wx @ left) / self.x_scale[:, None]
+        self.y_cancoef = (wy @ right.T) / self.y_scale[:, None]
+        self.penalized_roots = roots
+        u, v = self.transform(x, y)
+        self.cancorr = _paired_correlations(u, v)
+
+    def transform(self, exog, endog):
+        """Project paired observations using the fitted training preprocessing.
+
+        Parameters
+        ----------
+        exog : array_like
+            New exog observations, with the training feature count.
+        endog : array_like
+            Paired new endog observations, with the training feature count.
+
+        Returns
+        -------
+        x_scores : ndarray
+            Canonical scores for exog.
+        y_scores : ndarray
+            Canonical scores for endog, in the training component order.
+        """
+        x, y = _validate_views(exog, endog, min_rows=1)
+        if x.shape[1] != self.exog.shape[1] or y.shape[1] != self.endog.shape[1]:
+            raise ValueError("Feature counts must match the training views")
+        return ((x - self.x_mean) @ self.x_cancoef,
+                (y - self.y_mean) @ self.y_cancoef)
 
     def _fit(self, tolerance=1e-8):
         """
@@ -134,6 +271,10 @@ class CanCorr(Model):
         CanCorrTestResults
             Instance holding the canonical correlation test results.
         """
+        if self.penalty != (0.0, 0.0):
+            raise NotImplementedError(
+                "The classical F approximation is not available for regularized fits"
+            )
         nobs, k_yvar = self.endog.shape
         nobs, k_xvar = self.exog.shape
         eigenvals = np.power(self.cancorr, 2)
@@ -179,6 +320,82 @@ class CanCorr(Model):
         stats_mv = multivariate_stats(eigenvals,
                                       k_yvar, k_xvar, nobs - k_xvar - 1)
         return CanCorrTestResults(stats, stats_mv)
+
+
+def select_cancorr_penalty(endog, exog, penalty_grid, cv=5, standardize=False, rng=None):
+    """Select ridge penalties by K-fold held-out canonical correlation.
+
+    Parameters
+    ----------
+    endog, exog : array_like
+        Complete, finite paired training views. No external test data are
+        accepted. Centering, scaling and covariance penalties are estimated
+        separately on each fold's training observations.
+    penalty_grid : sequence of pair of float
+        Candidate (exog, endog) trace-relative penalties.
+    cv : int, optional
+        Number of shuffled folds. The default is 5. Each validation fold must
+        contain at least two rows and each training fold at least three.
+    standardize : bool, optional
+        Standardize within each training fold. The default is False.
+    rng : int, array_like of int, numpy.random.Generator, or numpy.random.RandomState, optional
+        Entropy for shuffling rows. The global NumPy state is not used.
+
+    Returns
+    -------
+    Bunch
+        ``model`` is a CanCorr refit on all supplied training data; ``penalty``
+        is the selected pair; ``penalties`` contains the candidates;
+        ``cv_scores`` and ``mean_scores`` contain signed first-component
+        validation correlations. ``folds`` contains training/validation index
+        pairs, and ``failures`` records inapplicable candidate/fold fits.
+
+    Notes
+    -----
+    A candidate failing any fold is excluded, with a NaN mean score. If all
+    candidates fail, a ValueError is raised. Scores equal within 1e-12 prefer
+    the larger total penalty. Fold scores are averaged without aligning or
+    concatenating canonical scores across folds. This helper selects
+    penalties; it does not produce a p-value or an unbiased performance
+    estimate for the selected model. Evaluate that model on separate data.
+    """
+    x, y = _validate_views(exog, endog, min_rows=3)
+    nobs = len(x)
+    if (isinstance(cv, (bool, np.bool_)) or not isinstance(cv, (int, np.integer))
+            or cv < 2 or nobs // cv < 2 or nobs - int(np.ceil(nobs / cv)) < 3):
+        raise ValueError("cv must provide at least two validation and three training rows per fold")
+    penalties = [_validate_penalty(pair) for pair in penalty_grid]
+    if not penalties:
+        raise ValueError("penalty_grid must contain at least one candidate")
+    if not isinstance(standardize, (bool, np.bool_)):
+        raise ValueError("standardize must be a boolean")
+    generator = rng if isinstance(rng, np.random.RandomState) else np.random.default_rng(rng)
+    parts = np.array_split(generator.permutation(nobs), cv)
+    folds = [(np.concatenate(parts[:j] + parts[j + 1:]), part)
+             for j, part in enumerate(parts)]
+    scores = np.full((len(penalties), cv), np.nan)
+    failures = []
+    for i, penalty in enumerate(penalties):
+        for j, (train, validation) in enumerate(folds):
+            try:
+                model = CanCorr(y[train], x[train], penalty=penalty,
+                                standardize=standardize)
+                u, v = model.transform(x[validation], y[validation])
+                scores[i, j] = _paired_correlations(u[:, :1], v[:, :1])[0]
+            except ValueError as exc:
+                failures.append({"candidate": i, "fold": j, "reason": str(exc)})
+    means = scores.mean(1)
+    eligible = np.flatnonzero(np.isfinite(means))
+    if not len(eligible):
+        raise ValueError("No penalty candidate could be evaluated on every fold")
+    best = eligible[0]
+    for i in eligible[1:]:
+        tied = np.isclose(means[i], means[best], rtol=1e-12, atol=1e-12)
+        if (means[i] > means[best] and not tied) or (tied and sum(penalties[i]) > sum(penalties[best])):
+            best = i
+    model = CanCorr(y, x, penalty=penalties[best], standardize=standardize)
+    return Bunch(model=model, penalty=penalties[best], penalties=penalties,
+                 cv_scores=scores, mean_scores=means, folds=folds, failures=failures)
 
 
 class CanCorrTestResults:
