@@ -34,18 +34,21 @@ jobs:
               spec = importlib.util.spec_from_file_location(Path(path).stem, path)
               mod = importlib.util.module_from_spec(spec)
               spec.loader.exec_module(mod)
+              mod_marks = getattr(mod, "pytestmark", [])
+              if not isinstance(mod_marks, list):
+                  mod_marks = [mod_marks]
               for name, fn in inspect.getmembers(mod, inspect.isfunction):
                   if not name.startswith("test_"):
                       continue
                   sig = inspect.signature(fn)
-                  mark = getattr(fn, "pytestmark", [])
+                  marks = mod_marks + list(getattr(fn, "pytestmark", []))
                   param_sets = [()]
-                  for m in mark:
-                      if m.name == "parametrize":
+                  for m in marks:
+                      if getattr(m, "name", "") == "parametrize":
                           argnames = [a.strip() for a in m.args[0].split(",")]
                           vals = m.args[1] if len(argnames) > 1 else [(v,) for v in m.args[1]]
                           param_sets = vals
-                  if "input_type" in sig.parameters:
+                  if "input_type" in sig.parameters and param_sets == [()]:
                       param_sets = [("array",), ("df",), ("formula",)]
                   for args in param_sets:
                       fn(*args)
