@@ -1,4 +1,4 @@
-﻿name: Ridge CCA CI
+name: Ridge CCA CI
 
 on:
   push:
