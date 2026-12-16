@@ -29,7 +29,6 @@ jobs:
           cat << 'EOF' > _ci_runner.py
           import glob, importlib.util, inspect
           from pathlib import Path
-
           passed = 0
           for path in sorted(glob.glob("statsmodels/multivariate/tests/test_cancorr*.py")):
               spec = importlib.util.spec_from_file_location(Path(path).stem, path)
@@ -53,5 +52,5 @@ jobs:
                       passed += 1
           print(f"ALL {passed} TESTS PASSED!")
           EOF
-          coverage run --source=statsmodels.multivariate.cancorr _ci_runner.py
+          coverage run --source=statsmodels/multivariate/cancorr.py _ci_runner.py
           coverage report -m --fail-under=90
