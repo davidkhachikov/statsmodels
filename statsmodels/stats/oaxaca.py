@@ -46,12 +46,14 @@ Estimates," The Journal of Human Resources, 1973.
 """
 
 from textwrap import dedent
+import warnings
 
 import numpy as np
 
 from statsmodels.regression.linear_model import OLS
 from statsmodels.tools.rng_qrng import check_random_state
 from statsmodels.tools.tools import add_constant
+from statsmodels.tools.validation import array_like
 
 
 class OaxacaBlinder:
@@ -70,11 +72,25 @@ class OaxacaBlinder:
         The column of the exogenous variable(s) on which to split. This would
         generally be the group that you wish to explain the two means for.
         Int of the column for a NumPy array or int/string for the name of
-        the column in Pandas.
+        the column in Pandas. The column must have exactly two distinct
+        values.
+
+        .. versionchanged:: 0.16.0
+
+            A column with another number of distinct values raises
+            ValueError. Previously a column with more than two values gave
+            a decomposition of the first two groups that used all groups in
+            the pooled regression.
     hasconst : bool, optional
         Indicates whether the two exogenous variables include a user-supplied
         constant. If True, a constant is assumed. If False, a constant is added
-        at the start. If nothing is supplied, then True is assumed.
+        as the last column. If nothing is supplied, then True is assumed.
+
+        .. versionchanged:: 0.16.0
+
+            Other false values than False, such as 0 or numpy.False_, add a
+            constant. They were treated like True. None is still treated
+            like True.
     swap : bool, optional
         Imitates the STATA Oaxaca command by allowing users to choose to swap
         groups. Unlike STATA, this is assumed to be True instead of False.
@@ -138,6 +154,8 @@ class OaxacaBlinder:
         if str(type(exog)).find("pandas") != -1:
             bifurcate = exog.columns.get_loc(bifurcate)
             endog, exog = np.array(endog), np.array(exog)
+        else:
+            exog = array_like(exog, "exog", ndim=2)
 
         self.two_fold_type = None
         self.bifurcate = bifurcate
@@ -149,6 +167,11 @@ class OaxacaBlinder:
         bi_col = exog[:, bifurcate]
         endog = np.column_stack((bi_col, endog))
         bi = np.unique(bi_col)
+        if len(bi) != 2:
+            raise ValueError(
+                "The bifurcate column must have exactly two distinct values, "
+                f"found {len(bi)}"
+            )
         self.bi_col = bi_col
         self.rng = check_random_state(rng)
 
@@ -164,7 +187,6 @@ class OaxacaBlinder:
         endog_s = endog_s[:, 1]
         self.endog = endog[:, 1]
 
-        self.len_f, self.len_s = len(endog_f), len(endog_s)
         self.gap = endog_f.mean() - endog_s.mean()
 
         if swap and self.gap < 0:
@@ -174,8 +196,11 @@ class OaxacaBlinder:
             bi[0], bi[1] = bi[1], bi[0]
 
         self.bi = bi
+        # The group sizes after a swap, so that they match the groups of
+        # _f_model and _s_model
+        self.len_f, self.len_s = len(endog_f), len(endog_s)
 
-        if hasconst is False:
+        if hasconst is not None and not hasconst:
             exog_f = add_constant(exog_f, prepend=False)
             exog_s = add_constant(exog_s, prepend=False)
             self.exog = add_constant(self.exog, prepend=False)
@@ -209,9 +234,13 @@ class OaxacaBlinder:
 
         Parameters
         ----------
-        decomp_type : int
+        decomp_type : {2, 3}
             The type of decomposition being bootstrapped. Use 2 for the
             two-fold decomposition or 3 for the three-fold decomposition.
+
+            .. versionchanged:: 0.16.0
+
+                Other values raise ValueError. Previously they returned None.
         n : int, optional
             The number of bootstrap iterations to use to calculate the
             standard errors. This defaults to 5000, but is overridden by
@@ -220,7 +249,18 @@ class OaxacaBlinder:
             The confidence level used when trimming the bootstrap
             distribution before computing the standard deviation. This
             defaults to 0.99, but is overridden by ``self.submitted_conf``
-            when it is not None.
+            when it is not None. The standard deviation is that of the
+            sorted replications ``round(n * (1 - conf))`` to
+            ``round(n * conf) - 1`` (counting from 0).
+
+            .. versionchanged:: 0.16.0
+
+                The bounds are rounded. They were truncated, which depends
+                on rounding errors (``n * (1 - conf)`` is
+                499.9999999999999 for ``n=5000`` and ``conf=0.9``, which
+                dropped 499 replications at the lower end and 500 at the
+                upper end) and dropped one replication at the upper end
+                and none at the lower end for ``n=20`` and ``conf=0.99``.
 
         Returns
         -------
@@ -228,6 +268,8 @@ class OaxacaBlinder:
             The bootstrapped standard errors for each effect of the
             requested decomposition.
         """
+        if decomp_type not in (2, 3):
+            raise ValueError(f"decomp_type must be 2 or 3, got {decomp_type!r}")
         if self.submitted_n is not None:
             n = self.submitted_n
         if self.submitted_conf is not None:
@@ -269,7 +311,7 @@ class OaxacaBlinder:
 
             two_fold_type = self.two_fold_type
 
-            if self.hasconst is False:
+            if self.hasconst is not None and not self.hasconst:
                 exog_f = add_constant(exog_f, prepend=False)
                 exog_s = add_constant(exog_s, prepend=False)
                 exog = add_constant(exog, prepend=False)
@@ -295,7 +337,7 @@ class OaxacaBlinder:
                 coef_eff_list.append(coef_eff)
                 int_eff_list.append(int_eff)
 
-            elif decomp_type == 2:
+            else:  # decomp_type == 2
                 len_f = len(exog_f)
                 len_s = len(exog_s)
 
@@ -334,14 +376,14 @@ class OaxacaBlinder:
                 unexp_eff_list.append(unexplained)
                 exp_eff_list.append(explained)
 
-        high, low = int(n * conf), int(n * (1 - conf))
+        high, low = round(n * conf), round(n * (1 - conf))
         if decomp_type == 3:
             return [
                 np.std(np.sort(endow_eff_list)[low:high]),
                 np.std(np.sort(coef_eff_list)[low:high]),
                 np.std(np.sort(int_eff_list)[low:high]),
             ]
-        elif decomp_type == 2:
+        else:  # decomp_type == 2
             return [
                 np.std(np.sort(unexp_eff_list)[low:high]),
                 np.std(np.sort(exp_eff_list)[low:high]),
@@ -355,6 +397,11 @@ class OaxacaBlinder:
         ----------
         std : bool, optional
             If true, bootstrapped standard errors will be calculated.
+
+            .. versionchanged:: 0.16.0
+
+                Other true values than True, such as 1 or numpy.True_, are
+                no longer ignored.
         n : int, optional
             The number of iterations to use to calculate the bootstrapped
             standard errors. This defaults to 5000.
@@ -379,7 +426,7 @@ class OaxacaBlinder:
             self._f_model.params - self._s_model.params
         )
 
-        if std is True:
+        if std:
             std_val = self.variance(3)
 
         return OaxacaResults(
@@ -399,16 +446,29 @@ class OaxacaBlinder:
         """
         Calculates the two-fold or pooled Oaxaca Blinder Decompositions
 
+        .. versionchanged:: 0.16.0
+
+           The ``"cotton"`` weights use the sample size of the group whose
+           coefficients they multiply. When the groups were swapped, which
+           ``swap=True`` does if the first group has the lower mean, each
+           group's coefficients were weighted by the share of the other
+           group, so that the explained and unexplained effects were wrong
+           for groups of different sizes.
+
         Parameters
         ----------
         std : bool, optional
             If true, bootstrapped standard errors will be calculated.
+
+            .. versionchanged:: 0.16.0
+
+                Other true values than True, such as 1 or numpy.True_, are
+                no longer ignored.
         two_fold_type : str, optional
             This method allows for the specific calculation of the
             non-discriminatory model. There are five different types
             available at this time: pooled, nuemark, cotton, reimers,
-            self_submitted. Pooled is assumed and if a non-viable
-            parameter is given, pooled will be run.
+            self_submitted. Pooled is the default.
 
             pooled - This type assumes that the pooled model's parameters
             (a normal regression) is the non-discriminatory model.
@@ -432,6 +492,13 @@ class OaxacaBlinder:
             own weights. Please be sure to put the weight of the larger mean
             group only. This should be submitted in the
             submitted_weights variable.
+
+            .. deprecated:: 0.16.0
+
+                Other values run the pooled decomposition and issue a
+                FutureWarning. They will raise a ValueError in statsmodels
+                0.18.0, except "neumark", the spelling of Neumark (1988),
+                which will then be an alias of "nuemark".
         submitted_weight : int or float, optional
             Required only for self_submitted. This is the submitted weight
             for the larger mean. If the weight for the larger mean is p,
@@ -451,6 +518,24 @@ class OaxacaBlinder:
         OaxacaResults
             A results container for the two-fold decomposition.
         """
+        known_types = ("pooled", "nuemark", "cotton", "reimers", "self_submitted")
+        if two_fold_type not in known_types:
+            if two_fold_type == "neumark":
+                msg = (
+                    'two_fold_type="neumark" runs the pooled decomposition. In '
+                    'statsmodels 0.18.0 it will be an alias of "nuemark", the '
+                    'decomposition of Neumark (1988). Pass "nuemark" for that '
+                    'decomposition, or "pooled" to keep the current result, '
+                    "and silence this warning."
+                )
+            else:
+                msg = (
+                    f"two_fold_type={two_fold_type!r} is not one of "
+                    f"{', '.join(known_types)} and runs the pooled "
+                    "decomposition. It will raise a ValueError in statsmodels "
+                    '0.18.0. Pass "pooled" for the pooled decomposition.'
+                )
+            warnings.warn(msg, FutureWarning, stacklevel=2)
         self.submitted_n = n
         self.submitted_conf = conf
         std_val = None
@@ -491,7 +576,7 @@ class OaxacaBlinder:
         ) + (self.exog_s_mean @ (self.t_params - self._s_model.params))
         self.explained = (self.exog_f_mean - self.exog_s_mean) @ self.t_params
 
-        if std is True:
+        if std:
             std_val = self.variance(2)
 
         return OaxacaResults(
@@ -510,10 +595,15 @@ class OaxacaResults:
         (unexplained, explained, gap); for a three-fold decomposition
         this is (endowment effect, coefficient effect, interaction
         effect, gap).
-    model_type : int
+    model_type : {2, 3}
         The type of decomposition that produced ``results``. 2 indicates
         a two-fold decomposition and 3 indicates a three-fold
         decomposition.
+
+        .. versionchanged:: 0.16.0
+
+            Other values raise ValueError. Previously the instance was
+            created and its ``summary`` returned None.
     std_val : tuple of float or None, optional
         The bootstrapped standard errors corresponding to each value in
         ``results``, in the same order. None if standard errors were not
@@ -569,6 +659,8 @@ class OaxacaResults:
     """
 
     def __init__(self, results, model_type, std_val=None):
+        if model_type not in (2, 3):
+            raise ValueError(f"model_type must be 2 or 3, got {model_type!r}")
         self.params = results
         self.std = std_val
         self.model_type = model_type
