@@ -1,0 +1,28 @@
+﻿name: Ridge CCA CI
+
+on:
+  push:
+    branches: [ridge-cancorr]
+  pull_request:
+    branches: [ridge-cancorr]
+
+jobs:
+  test-cancorr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scipy pandas patsy packaging cython meson-python ninja pytest pytest-cov
+      - name: Build statsmodels in editable mode
+        run: pip install --no-build-isolation --no-deps -e .
+      - name: Run CanCorr tests & coverage
+        run: |
+          pytest statsmodels/multivariate/tests/test_cancorr*.py \
+            --cov=statsmodels.multivariate.cancorr \
+            --cov-report=term-missing \
+            --cov-fail-under=90

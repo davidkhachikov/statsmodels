@@ -321,6 +321,91 @@ class CanCorr(Model):
                                       k_yvar, k_xvar, nobs - k_xvar - 1)
         return CanCorrTestResults(stats, stats_mv)
 
+    def perm_test(self, n_perm=500, n_components=None, rng=None):
+        """
+        Permutation test for canonical correlations, supporting regularized fits.
+
+        For component k > 1, earlier canonical scores (1..k-1) are partialled out
+        via orthogonal projection in sample space before permuting rows and
+        re-projecting into the orthogonal complement (Winkler et al., 2020).
+
+        Parameters
+        ----------
+        n_perm : int, optional
+            Number of random permutations per component. Default is 500.
+        n_components : int, optional
+            Number of leading canonical correlations to test. Defaults to
+            all retained components.
+        rng : int, array_like of int, Generator, or RandomState, optional
+            Seed or random number generator.
+
+        Returns
+        -------
+        DataFrame
+            Table with observed penalized roots, training Pearson correlations,
+            raw permutation p-values, and step-down adjusted p-values.
+        """
+        if (isinstance(n_perm, (bool, np.bool_))
+                or not isinstance(n_perm, (int, np.integer)) or n_perm < 1):
+            raise ValueError("n_perm must be a positive integer")
+        max_k = len(self.penalized_roots)
+        if n_components is None:
+            k_test = max_k
+        else:
+            if (isinstance(n_components, (bool, np.bool_))
+                    or not isinstance(n_components, (int, np.integer))
+                    or not 1 <= n_components <= max_k):
+                raise ValueError(f"n_components must be between 1 and {max_k}")
+            k_test = int(n_components)
+
+        generator = (rng if isinstance(rng, np.random.RandomState)
+                     else np.random.default_rng(rng))
+        x = np.asarray(self.exog, dtype=float)
+        y = np.asarray(self.endog, dtype=float)
+        xc = (x - self.x_mean) / self.x_scale
+        yc = (y - self.y_mean) / self.y_scale
+        u_all, v_all = self.transform(x, y)
+        nobs = len(x)
+
+        def residualize(mat, basis):
+            if basis.shape[1] == 0:
+                return mat, None
+            q, _ = np.linalg.qr(basis, mode="reduced")
+            return mat - q @ (q.T @ mat), q
+
+        raw_p = np.empty(k_test)
+        for k in range(k_test):
+            obs_stat = self.penalized_roots[k]
+            x_res, _ = residualize(xc, u_all[:, :k])
+            y_res, q_v = residualize(yc, v_all[:, :k])
+            exceed = 0
+            for _ in range(n_perm):
+                perm = generator.permutation(nobs)
+                y_perm = y_res[perm]
+                if q_v is not None:
+                    y_perm = y_perm - q_v @ (q_v.T @ y_perm)
+                try:
+                    perm_fit = CanCorr(
+                        y_perm, x_res,
+                        tolerance=1e-8,
+                        penalty=self.penalty,
+                        standardize=False,
+                    )
+                    perm_stat = perm_fit.penalized_roots[0]
+                except ValueError:
+                    perm_stat = 0.0
+                if perm_stat >= obs_stat - 1e-12:
+                    exceed += 1
+            raw_p[k] = (exceed + 1) / (n_perm + 1)
+
+        adj_p = np.maximum.accumulate(raw_p)
+        return pd.DataFrame({
+            "penalized_root": self.penalized_roots[:k_test],
+            "cancorr": self.cancorr[:k_test],
+            "p_value": raw_p,
+            "p_value_stepdown": adj_p,
+        }, index=pd.RangeIndex(1, k_test + 1, name="component"))
+
 
 def select_cancorr_penalty(endog, exog, penalty_grid, cv=5, standardize=False, rng=None):
     """Select ridge penalties by K-fold held-out canonical correlation.

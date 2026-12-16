@@ -96,7 +96,8 @@ The cross-validation score is a selection criterion. Evaluate generalization
 on separate test observations. Neither numerical agreement with a reference
 implementation nor a large training correlation establishes statistical
 significance. The classical ``corr_test`` F approximation is unavailable for
-penalized fits; a permutation test for these fits is not implemented here.
+penalized fits; use ``model.perm_test(n_perm=500)`` for sequential
+permutation inference across canonical components.
 
 
 MANOVA
