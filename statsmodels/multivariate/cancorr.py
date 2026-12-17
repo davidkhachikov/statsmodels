@@ -12,6 +12,7 @@ import scipy
 from statsmodels.base.model import Model
 from statsmodels.formula.formulatools import advance_eval_env
 from statsmodels.iolib import summary2
+from statsmodels.tools.sm_exceptions import HypothesisTestWarning
 from statsmodels.tools.tools import Bunch
 
 from .multivariate_ols import _summary_table, multivariate_stats
@@ -169,6 +170,7 @@ class CanCorr(Model):
         if not isinstance(standardize, (bool, np.bool_)):
             raise ValueError("standardize must be a boolean")
         self.standardize = bool(standardize)
+        self.tolerance = tolerance
         super().__init__(endog, exog, missing=missing, hasconst=hasconst, **kwargs)
         # ModelData squeezes a single endogenous column to one dimension.
         if self.endog.ndim == 1:
@@ -204,7 +206,7 @@ class CanCorr(Model):
 
         def factors(z, alpha):
             u, s, vt = svd(z, full_matrices=False)
-            threshold = max(tolerance, s[0] * max(z.shape) * np.finfo(float).eps)
+            threshold = s[0] * max(tolerance, max(z.shape) * np.finfo(float).eps)
             rank = int(np.sum(s > threshold))
             if not rank:
                 raise ValueError("Each view must have nonzero numerical rank")
@@ -421,6 +423,16 @@ class CanCorr(Model):
         For component k > 1, earlier canonical scores (1..k-1) are partialled out
         via orthogonal projection in sample space before permuting rows and
         re-projecting into the orthogonal complement (Winkler et al., 2020).
+        The observed statistic for component k is the leading penalized root
+        of a refit on the same residualized data used for the permutations.
+        A permutation refit that fails numerically raises; failures are not
+        treated as zero roots.
+
+        For the global independence null with exchangeable rows, a
+        trace-relative penalty is invariant under row permutation, so
+        penalized fits are accepted. The calibration of penalized
+        permutation p-values, and of later-rank hypotheses in general, has
+        not been validated.
 
         Parameters
         ----------
@@ -459,6 +471,14 @@ class CanCorr(Model):
         yc = (y - self.y_mean) / self.y_scale
         u_all, v_all = self.transform(x, y)
         nobs = len(x)
+        if k_test > 1:
+            warnings.warn(
+                "Later-rank permutation hypotheses have no general "
+                "finite-sample guarantee; interpret sequential p-values "
+                "with caution.",
+                HypothesisTestWarning,
+                stacklevel=2,
+            )
 
         def residualize(mat, basis):
             if basis.shape[1] == 0:
@@ -468,25 +488,28 @@ class CanCorr(Model):
 
         raw_p = np.empty(k_test)
         for k in range(k_test):
-            obs_stat = self.penalized_roots[k]
             x_res, _ = residualize(xc, u_all[:, :k])
             y_res, q_v = residualize(yc, v_all[:, :k])
+
+            def leading_root(xr, yr):
+                fit = CanCorr(
+                    yr, xr,
+                    tolerance=self.tolerance,
+                    penalty=self.penalty,
+                    standardize=False,
+                )
+                return fit.penalized_roots[0]
+
+            # The observed statistic must come from the same residualized
+            # refit as the permutation statistics.
+            obs_stat = leading_root(x_res, y_res)
             exceed = 0
             for _ in range(n_perm):
                 perm = generator.permutation(nobs)
                 y_perm = y_res[perm]
                 if q_v is not None:
                     y_perm = y_perm - q_v @ (q_v.T @ y_perm)
-                try:
-                    perm_fit = CanCorr(
-                        y_perm, x_res,
-                        tolerance=1e-8,
-                        penalty=self.penalty,
-                        standardize=False,
-                    )
-                    perm_stat = perm_fit.penalized_roots[0]
-                except ValueError:
-                    perm_stat = 0.0
+                perm_stat = leading_root(x_res, y_perm)
                 if perm_stat >= obs_stat - 1e-12:
                     exceed += 1
             raw_p[k] = (exceed + 1) / (n_perm + 1)
@@ -531,8 +554,8 @@ def select_cancorr_penalty(endog, exog, penalty_grid, cv=5, standardize=False, r
     Notes
     -----
     A candidate failing any fold is excluded, with a NaN mean score. If all
-    candidates fail, a ValueError is raised. Scores equal within 1e-12 prefer
-    the larger total penalty. Fold scores are averaged without aligning or
+    candidates fail, a ValueError is raised. Exact ties in the mean score
+    prefer the larger total penalty. Fold scores are averaged without aligning or
     concatenating canonical scores across folds. This helper selects
     penalties; it does not produce a p-value or an unbiased performance
     estimate for the selected model. Evaluate that model on separate data.
@@ -566,10 +589,12 @@ def select_cancorr_penalty(endog, exog, penalty_grid, cv=5, standardize=False, r
     eligible = np.flatnonzero(np.isfinite(means))
     if not len(eligible):
         raise ValueError("No penalty candidate could be evaluated on every fold")
-    best = eligible[0]
-    for i in eligible[1:]:
-        tied = np.isclose(means[i], means[best], rtol=1e-12, atol=1e-12)
-        if (means[i] > means[best] and not tied) or (tied and sum(penalties[i]) > sum(penalties[best])):
+    # Ties are defined against the global maximum so the result does not
+    # depend on candidate order; exact ties prefer the larger total penalty.
+    top = eligible[np.argmax(means[eligible])]
+    best = top
+    for i in eligible:
+        if means[i] == means[top] and sum(penalties[i]) > sum(penalties[best]):
             best = i
     model = CanCorr(y, x, penalty=penalties[best], standardize=standardize)
     return Bunch(model=model, penalty=penalties[best], penalties=penalties,
