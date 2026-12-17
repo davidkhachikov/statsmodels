@@ -1,0 +1,38 @@
+name: Ridge CCA CI
+
+on:
+  push:
+    branches: [ridge-cancorr]
+  pull_request:
+    branches: [ridge-cancorr]
+
+jobs:
+  test-cancorr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy==2.2.6" scipy pandas patsy formulaic packaging setuptools-scm cython meson meson-python ninja pytest pytest-cov pytest-randomly ruff==0.14.5
+      - name: Lint changed files with ruff
+        run: python -m ruff check statsmodels/multivariate/cancorr.py statsmodels/multivariate/api.py statsmodels/multivariate/tests/test_cancorr_ridge.py statsmodels/multivariate/tests/test_cancorr_cv.py statsmodels/multivariate/tests/test_cancorr_perm.py
+      - name: Build statsmodels in editable mode
+        run: |
+          python -m pip install --no-build-isolation --no-deps -e .
+          python -m pip check
+          python -m pip freeze
+      - name: Verify clean imports
+        run: |
+          python -c "import sys, numpy; print(sys.executable); print(numpy.__version__, numpy.__file__)"
+          python -c "import numpy; import statsmodels.api; print('statsmodels import ok')"
+      - name: Run CanCorr tests & coverage
+        run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -p pytest_cov
+          statsmodels/multivariate/tests/test_cancorr*.py
+          --cov=statsmodels.multivariate.cancorr --cov-report=term-missing
+          --cov-fail-under=90
