@@ -405,14 +405,6 @@ New Features and Enhancements
 New functions and methods
 -------------------------
 
-- Add trace-relative ridge penalties and training-based ``transform`` to
-  :class:`~statsmodels.multivariate.cancorr.CanCorr`, preserving the default
-  zero-penalty calculation. Add
-  :func:`~statsmodels.multivariate.cancorr.select_cancorr_penalty` for K-fold
-  selection using signed held-out correlations. Penalized objective values
-  are stored separately from Pearson score correlations; the classical
-  F approximation is disabled for penalized fits, and ``CanCorr.perm_test``
-  provides sequential permutation p-values for regularized and classical fits.
 - Add :func:`~statsmodels.stats.diagnostic.compare_vuong`, the Vuong test for
   non-nested likelihood models, and its result class ``VuongTestResult``. The
   test supports AIC and BIC corrections and one-sided alternatives. The
