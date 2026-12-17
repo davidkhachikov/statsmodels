@@ -113,6 +113,13 @@ test = [
 lint = [
     "ruff",
 ]
+# Reproduce the ridge CCA benchmark and inference experiments
+benchmark = [
+    { include-group = "test" },
+    "cca-zoo>=4.0",
+    "scikit-learn>=1.4",
+    "threadpoolctl",
+]
 # Build the documentation, in addition to the dev group
 doc = [
     "sphinx",
