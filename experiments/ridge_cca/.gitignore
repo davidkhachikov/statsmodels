@@ -1,0 +1,7 @@
+.pytest_cache/
+.ruff_cache/
+.r-library/
+__pycache__/
+research/cache/
+data/raw/
+reports/
