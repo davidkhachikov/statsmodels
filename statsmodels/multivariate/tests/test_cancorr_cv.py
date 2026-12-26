@@ -1,7 +1,11 @@
+import warnings
+
 import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
+import pandas as pd
 import pytest
 
+import statsmodels
 from statsmodels.multivariate.cancorr import CanCorr, select_cancorr_penalty
 
 
@@ -23,8 +27,12 @@ def test_cv_matches_train_only_preprocessing_and_manual_fold_scores():
         for j, (train, validation) in enumerate(result.folds):
             model = CanCorr(y[train], x[train], penalty=penalty, standardize=True)
             expected[i, j] = correlation(model, x[validation], y[validation])
-    assert_allclose(result.cv_scores, expected, atol=1e-12)
-    assert_allclose(result.mean_scores, expected.mean(1), atol=1e-12)
+    # Fold scores are correlations in [-1, 1]; some folds can give values
+    # near zero, so an absolute tolerance is needed. The reference and the
+    # implementation use the same data and the same fold splits.
+    assert_allclose(result.cv_scores, expected, atol=1e-12, rtol=1e-12)
+    # Mean scores can also be near zero for the same reason.
+    assert_allclose(result.mean_scores, expected.mean(1), atol=1e-12, rtol=1e-12)
     assert result.penalty == grid[np.argmax(expected.mean(1))]
     assert_allclose(result.model.x_mean, x.mean(0))
     assert_allclose(result.model.y_mean, y.mean(0))
@@ -97,6 +105,7 @@ def test_positive_grid_wide_collinear_matches_full_fold_refits(standardize):
             fit = CanCorr(y[train], x[train], penalty=penalty,
                           standardize=standardize)
             manual[i, j] = correlation(fit, x[validation], y[validation])
+    # Correlation entries can be near zero, so both tolerances are kept.
     assert_allclose(result.cv_scores, manual, atol=1e-12, rtol=1e-12)
     assert result.penalty == grid[np.argmax(manual.mean(1))]
 
@@ -105,3 +114,104 @@ def test_selector_is_available_from_multivariate_api():
     from statsmodels.multivariate import api
 
     assert api.select_cancorr_penalty is select_cancorr_penalty
+
+
+def test_select_cancorr_penalty_matches_labels():
+    rng = np.random.default_rng(7)
+    n = 30
+    labels = [f"r{i}" for i in range(n)]
+    base_x = pd.DataFrame(rng.normal(size=(n, 3)), index=labels)
+    base_y = pd.DataFrame(rng.normal(size=(n, 2)), index=labels)
+    permuted_y = base_y.iloc[rng.permutation(n)].copy()
+    grid = [(0.1, 1), (1, 1)]
+
+    # Matching enabled: permuted rows are aligned to base_x by label.
+    with statsmodels.option_context("future.match_labels", True):
+        matched = select_cancorr_penalty(
+            permuted_y, base_x, grid, cv=3, rng=11
+        )
+        ordered = select_cancorr_penalty(
+            base_y, base_x, grid, cv=3, rng=11
+        )
+    # Fold correlations can be near zero, so atol is included.
+    assert_allclose(matched.cv_scores, ordered.cv_scores, atol=1e-12, rtol=1e-12)
+
+    # Matching disabled: positional pairing with a warning.
+    with statsmodels.option_context("future.match_labels", False):
+        with pytest.warns(FutureWarning, match="match_labels"):
+            positional = select_cancorr_penalty(
+                permuted_y, base_x, grid, cv=3, rng=11
+            )
+        expected_pos = select_cancorr_penalty(
+            permuted_y.to_numpy(), base_x.to_numpy(), grid, cv=3, rng=11
+        )
+    assert_array_equal(positional.cv_scores, expected_pos.cv_scores)
+    assert not np.allclose(positional.cv_scores, ordered.cv_scores)
+
+    # Different labels raise when matching is enabled, and warn when disabled.
+    different_y = base_y.copy()
+    different_y.index = [f"other_{i}" for i in range(n)]
+    with statsmodels.option_context("future.match_labels", True):
+        with pytest.raises(ValueError):
+            select_cancorr_penalty(different_y, base_x, grid, cv=3, rng=11)
+    with statsmodels.option_context("future.match_labels", False):
+        with pytest.warns(FutureWarning, match="match_labels"):
+            select_cancorr_penalty(different_y, base_x, grid, cv=3, rng=11)
+
+    # Default RangeIndex: paired without warning in either mode.
+    default_x = base_x.reset_index(drop=True)
+    default_y = base_y.reset_index(drop=True)
+    for match_labels in (True, False):
+        with statsmodels.option_context("future.match_labels", match_labels):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                res = select_cancorr_penalty(
+                    default_y, default_x, grid, cv=3, rng=11
+                )
+        assert_array_equal(res.cv_scores, ordered.cv_scores)
+
+
+def test_transform_matches_labels():
+    rng = np.random.default_rng(8)
+    n = 40
+    labels = [f"r{i}" for i in range(n)]
+    x = pd.DataFrame(rng.normal(size=(n, 3)), index=labels)
+    y = pd.DataFrame(rng.normal(size=(n, 2)), index=labels)
+    model = CanCorr(y, x, penalty=(0.1, 1))
+    u_ordered, v_ordered = model.transform(x, y)
+
+    # Matching enabled: scores align with x by label.
+    permuted_y = y.iloc[rng.permutation(n)].copy()
+    with statsmodels.option_context("future.match_labels", True):
+        u_matched, v_matched = model.transform(x, permuted_y)
+    assert_array_equal(u_matched, u_ordered)
+    assert_array_equal(v_matched, v_ordered)
+
+    # Matching disabled: positional pairing with a warning.
+    with statsmodels.option_context("future.match_labels", False):
+        with pytest.warns(FutureWarning, match="match_labels"):
+            u_pos, v_pos = model.transform(x, permuted_y)
+    _, v_pos_expected = model.transform(x.to_numpy(), permuted_y.to_numpy())
+    assert_array_equal(u_pos, u_ordered)
+    assert_array_equal(v_pos, v_pos_expected)
+
+    # Different labels raise when matching is enabled, and warn when disabled.
+    different_y = y.copy()
+    different_y.index = [f"other_{i}" for i in range(n)]
+    with statsmodels.option_context("future.match_labels", True):
+        with pytest.raises(ValueError):
+            model.transform(x, different_y)
+    with statsmodels.option_context("future.match_labels", False):
+        with pytest.warns(FutureWarning, match="match_labels"):
+            model.transform(x, different_y)
+
+    # Default RangeIndex: paired without warning in either mode.
+    default_x = x.reset_index(drop=True)
+    default_y = y.reset_index(drop=True)
+    for match_labels in (True, False):
+        with statsmodels.option_context("future.match_labels", match_labels):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                u_def, v_def = model.transform(default_x, default_y)
+        assert_array_equal(u_def, u_ordered)
+        assert_array_equal(v_def, v_ordered)
